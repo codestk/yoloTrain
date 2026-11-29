@@ -1,0 +1,16 @@
+{
+  "audit_model": "D:\\yoloTrain\\runs\\detect\\yolo26s_640_20261128_213150\\weights\\best.pt",
+  "val_manifest": "D:\\yoloTrain\\val_split.txt",
+  "validation_policy": "format_only",
+  "images": 7046,
+  "classes": 25,
+  "issues": 316,
+  "issues_by_type": {
+    "possible_missing_annotation": 169,
+    "human_box_not_matched": 144,
+    "class_disagreement": 3
+  },
+  "tasks_mapped": 6574,
+  "ambiguous_task_matches": 472,
+  "warning": "Model disagreement is not proof of incorrect human annotation. Do not change labels just to reach zero alerts."
+}
