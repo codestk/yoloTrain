@@ -19,3 +19,4 @@ time,new_model,new_map50_95,new_map50,champ_map50_95,champ_map50,promoted
 20261129_005221_536583,D:\yoloTrain\runs\detect\yolo26s_640_20261128_213150\weights\best.pt,0.7885,0.9286,0.7883,0.9236,False
 20261130_023700_957385,D:\yoloTrain\runs\detect\yolo26s_640_20261129_230955\weights\best.pt,0.7966,0.9382,0.7594,0.8924,True
 20261201_030025_843685,D:\yoloTrain\runs\detect\yolo26s_640_20261130_233313\weights\best.pt,0.7982,0.9444,0.7962,0.9360,True
+20261203_003735_990679,D:\yoloTrain\runs\detect\yolo26s_640_20261202_204319\weights\best.pt,0.8080,0.9492,0.7985,0.9430,True
