@@ -36,6 +36,7 @@ import argparse
 import csv
 import datetime as dt
 import html
+import json
 import os
 import shutil
 import sys
@@ -89,12 +90,28 @@ def blur_px(gray: "np.ndarray", min_edges: int = 300) -> tuple[float | None, int
     return float(np.sqrt(max(sb2, 0.0))), n
 
 
-def sharpness(path: Path, size: int) -> tuple[str, float | None, int, bool]:
+def sharpness(path: Path, size: int, thumb_dir: "Path | None" = None,
+              thumb_name: str = "") -> tuple[str, float | None, int, bool]:
     """คืนค่า (path, blur_px, จำนวนจุดขอบ, อ่านไฟล์ได้ไหม)"""
-    gray = read_gray(path)
-    if gray is None:
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+        color = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+    except OSError:
+        color = None
+    if color is None:
         return str(path), None, 0, False
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
+    if thumb_dir is not None:
+        # รูปย่อ JPEG เล็กๆ สำหรับหน้า review (ภาพเต็ม 2-3 MB ต่อภาพทำให้ browser ค้าง)
+        # ครอปกลางภาพ 50% เพื่อให้เห็นความเบลอชัด แล้วย่อเหลือกว้าง 320px
+        crop = color[h // 4: h * 3 // 4, w // 4: w * 3 // 4]
+        tw = 320
+        th = max(1, round(crop.shape[0] * tw / crop.shape[1]))
+        thumb = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            buf.tofile(str(thumb_dir / thumb_name))
     scale = size / max(h, w)
     if scale < 1:
         gray = cv2.resize(gray, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
@@ -141,25 +158,51 @@ def save_exclude(path: Path, names: set[str]) -> None:
     path.write_text("\n".join(lines + sorted(names)) + "\n", encoding="utf-8")
 
 
-def write_review_html(path: Path, rows: list[dict], images_dir: Path, limit: int) -> None:
-    """หน้า HTML แสดงภาพเรียงจากเบลอสุด ใช้ตรวจด้วยตาก่อนตัดสินใจ"""
-    cards = []
+def write_review_html(path: Path, rows: list[dict], images_dir: Path, limit: int,
+                      thumb_dir: Path, per_page: int = 60) -> None:
+    """หน้า HTML แสดงรูปย่อเรียงจากเบลอสุด แบ่งหน้า (โหลดทีละ per_page รูป) - ไม่ทำให้ browser ค้าง"""
+    items = []
     for r in rows[:limit]:
-        uri = Path(r["path"]).resolve().as_uri()
-        color = {"BLUR": "#c0392b", "OK": "#27ae60"}.get(r["status"], "#888")
-        cards.append(
-            f'<a href="{uri}" target="_blank" class="card" style="border-color:{color}">'
-            f'<img loading="lazy" src="{uri}"><div><b style="color:{color}">{r["status"]}</b> '
-            f'blur {r["blur"]:.2f}px<br><small>{html.escape(Path(r["path"]).name)}</small></div></a>')
+        items.append({
+            "t": (thumb_dir.name + "/" + r["thumb"]),
+            "u": Path(r["path"]).resolve().as_uri(),
+            "n": Path(r["path"]).name,
+            "s": r["status"],
+            "b": round(r["blur"], 2),
+        })
+    data = json.dumps(items, ensure_ascii=False)
     page = f"""<!doctype html><meta charset="utf-8"><title>Blur review</title>
 <style>body{{font-family:sans-serif;background:#222;color:#eee;margin:16px}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}}
 .card{{border:3px solid;border-radius:6px;background:#333;color:#eee;text-decoration:none;font-size:13px}}
-.card img{{width:100%;display:block}} .card div{{padding:4px 6px;word-break:break-all}}</style>
+.card img{{width:100%;display:block;aspect-ratio:5/4;object-fit:cover;background:#111}}
+.card div{{padding:4px 6px;word-break:break-all}}
+.nav{{margin:10px 0;display:flex;gap:8px;align-items:center}} button{{padding:6px 14px;font-size:14px}}</style>
 <h2>Blur review - {html.escape(str(images_dir))}</h2>
-<p>เรียงจากเบลอมากสุด {min(limit, len(rows))} ภาพแรก จาก {len(rows)} ภาพ (คลิกภาพเพื่อดูขนาดเต็ม).
-ดูว่าเส้นแบ่ง BLUR / OK อยู่ถูกตำแหน่งไหม ถ้าไม่ถูกให้ปรับ --max-blur</p>
-<div class="grid">{''.join(cards)}</div>"""
+<p>เรียงจากเบลอมากสุด {len(items)} ภาพ (รูปย่อ = กลางภาพ 50%). คลิกรูปเพื่อเปิดภาพเต็ม.
+ถ้าเส้นแบ่ง BLUR / OK ไม่ถูก ให้ปรับ --max-blur</p>
+<div class="nav"><button id="prev">&laquo; ก่อนหน้า</button><span id="info"></span>
+<button id="next">ถัดไป &raquo;</button></div>
+<div class="grid" id="grid"></div>
+<div class="nav"><button id="prev2">&laquo; ก่อนหน้า</button><button id="next2">ถัดไป &raquo;</button></div>
+<script>
+const D={data}, P={per_page}; let pg=0;
+const C={{BLUR:"#c0392b",OK:"#27ae60"}};
+function esc(x){{return x.replace(/[&<>"]/g,c=>({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}})[c]);}}
+function show(){{
+  const n=Math.max(1,Math.ceil(D.length/P)); pg=Math.min(Math.max(pg,0),n-1);
+  document.getElementById("info").textContent="หน้า "+(pg+1)+" / "+n;
+  document.getElementById("grid").innerHTML=D.slice(pg*P,pg*P+P).map(r=>{{
+    const c=C[r.s]||"#888";
+    return '<a class="card" target="_blank" href="'+r.u+'" style="border-color:'+c+'">'+
+      '<img loading="lazy" src="'+encodeURI(r.t)+'"><div><b style="color:'+c+'">'+r.s+'</b> blur '+
+      r.b.toFixed(2)+'px<br><small>'+esc(r.n)+'</small></div></a>';}}).join("");
+  window.scrollTo(0,0);
+}}
+for (const id of ["prev","prev2"]) document.getElementById(id).onclick=()=>{{pg--;show();}};
+for (const id of ["next","next2"]) document.getElementById(id).onclick=()=>{{pg++;show();}};
+show();
+</script>"""
     path.write_text(page, encoding="utf-8")
 
 
@@ -180,7 +223,9 @@ def main() -> int:
     ap.add_argument("--reject-dir", type=Path, default=ROOT / "blur_rejected")
     ap.add_argument("--report", type=Path, default=ROOT / "blur_report.csv")
     ap.add_argument("--review", type=Path, default=ROOT / "blur_review.html")
-    ap.add_argument("--review-limit", type=int, default=300, help="จำนวนภาพในหน้า review")
+    ap.add_argument("--review-limit", type=int, default=600, help="จำนวนภาพสูงสุดในหน้า review")
+    ap.add_argument("--per-page", type=int, default=60, help="จำนวนรูปต่อหน้าใน review")
+    ap.add_argument("--no-review", action="store_true", help="ไม่ต้องทำหน้า review/รูปย่อ")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     a = ap.parse_args()
 
@@ -208,7 +253,18 @@ def main() -> int:
 
     # ---- score every image
     print(f"กำลังวัดความคมชัด {len(images)} ภาพ ({a.workers} processes) ...")
-    jobs = [(p, a.size) for p in images]
+    thumb_dir = None
+    if not a.no_review:
+        thumb_dir = a.review.parent / (a.review.stem + "_thumbs")
+        if thumb_dir.exists():
+            for old in thumb_dir.glob("*.jpg"):
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        thumb_dir.mkdir(parents=True, exist_ok=True)
+    # ทำรูปย่อให้ทุกภาพตอนอ่านอยู่แล้ว (ไม่ต้องอ่านไฟล์ซ้ำ)
+    jobs = [(p, a.size, thumb_dir, f"{i:06d}.jpg") for i, p in enumerate(images)]
     results = []
     with ProcessPoolExecutor(max_workers=a.workers) as ex:
         for i, r in enumerate(ex.map(_score_one, jobs, chunksize=8), 1):
@@ -217,14 +273,15 @@ def main() -> int:
                 print(f"  {i}/{len(jobs)}", flush=True)
 
     rows = []
-    for path, b, n, readable in results:
+    for i, (path, b, n, readable) in enumerate(results):
         if not readable:
             status = "READ_ERROR"
         elif b is None:
             status = "NO_EDGES"
         else:
             status = "BLUR" if b > a.max_blur else "OK"
-        rows.append({"status": status, "blur": b if b is not None else -1.0, "edges": n, "path": path})
+        rows.append({"status": status, "blur": b if b is not None else -1.0, "edges": n, "path": path,
+                     "thumb": f"{i:06d}.jpg"})
     rows.sort(key=lambda r: -r["blur"])
     blurry = [r for r in rows if r["status"] == "BLUR"]
     errors = [r for r in rows if r["status"] == "READ_ERROR"]
@@ -237,7 +294,9 @@ def main() -> int:
         for r in rows:
             has_lbl = label_for(Path(r["path"]), images_dir, labels_dir).exists()
             w.writerow([r["status"], f'{r["blur"]:.3f}', r["edges"], has_lbl, r["path"]])
-    write_review_html(a.review, [r for r in rows if r["blur"] >= 0], images_dir, a.review_limit)
+    if thumb_dir is not None:
+        write_review_html(a.review, [r for r in rows if r["blur"] >= 0], images_dir,
+                          a.review_limit, thumb_dir, a.per_page)
 
     if vals:
         q = np.percentile(vals, [50, 95, 99, 100])
@@ -247,7 +306,9 @@ def main() -> int:
           f" | ไม่มีขอบ/ภาพว่าง {len(empty)} (ไม่คัดออก) | อ่านไม่ได้ {len(errors)}")
     if errors:
         print("  * ไฟล์ที่อ่านไม่ได้อาจเสีย (PNG CRC error) ดูรายชื่อใน report - สคริปต์ไม่ย้ายไฟล์พวกนี้")
-    print(f"รายงาน: {a.report}\nหน้าตรวจด้วยตา: {a.review}")
+    print(f"รายงาน: {a.report}")
+    if thumb_dir is not None:
+        print(f"หน้าตรวจด้วยตา: {a.review}  (รูปย่ออยู่ใน {thumb_dir.name}\\)")
 
     if not a.move:
         print("\n(โหมดรายงานอย่างเดียว - ใส่ --move เพื่อย้ายภาพเบลอออกจริง)")
