@@ -14,16 +14,21 @@ blur_filter.py - ตรวจความคมชัดของภาพใน
 โหมดการใช้งาน
   1) ดูรายงานก่อน (ไม่ย้ายไฟล์):
        python blur_filter.py
-     -> ได้ blur_report.csv + blur_review.html (ภาพเรียงจากเบลอสุด ไว้เปิดดูด้วยตา)
-
   2) ย้ายภาพเบลอ + label ออกจาก dataset:
        python blur_filter.py --move
-     -> ภาพ/label ถูกย้ายไป blur_rejected\<เวลา>\images|labels (ไม่ลบทิ้ง กู้คืนได้)
-     -> ชื่อภาพถูกบันทึกใน blur_exclude.txt
-
   3) ใช้รายชื่อเดิมคัดออกซ้ำ (หลัง export จาก Label Studio ใหม่ทุกครั้ง):
        python blur_filter.py --apply-exclude
-     -> ไม่คำนวณใหม่ แค่ย้ายภาพที่อยู่ใน blur_exclude.txt ออกจาก custom_data
+
+ผลทั้งหมดเก็บใน blur_output\ (ไม่รก root):
+  blur_output\
+    blur_exclude.txt            รายชื่อภาพที่เคยคัดออก (ใช้ข้ามรอบ, ลบบรรทัดเพื่อเอาภาพกลับ)
+    20261207_113000\            1 โฟลเดอร์ต่อการรัน 1 ครั้ง
+      blur_report.csv           คะแนนทุกภาพ เรียงจากเบลอมากสุด
+      blur_review.html          หน้าดูรูปย่อ แบ่งหน้า
+      summary.json              สรุปจำนวน
+      thumbs\                   รูปย่อสำหรับหน้า review
+      rejected\images|labels    ภาพ+label ที่ถูกย้ายออก (เฉพาะตอนใช้ --move)
+    exclude_20261208_090000\rejected\...   ภาพที่ย้ายออกด้วย --apply-exclude
 
 เกณฑ์ตัดสิน
   --max-blur 1.6     (ค่าเริ่มต้น) blur_px มากกว่า 1.6 = เบลอ
@@ -219,10 +224,10 @@ def main() -> int:
     ap.add_argument("--move", action="store_true", help="ย้ายภาพเบลอ + label ออกไป blur_rejected\\")
     ap.add_argument("--apply-exclude", action="store_true",
                     help="แค่ย้ายภาพที่อยู่ใน blur_exclude.txt ออก (ไม่คำนวณใหม่)")
-    ap.add_argument("--exclude-file", type=Path, default=ROOT / "blur_exclude.txt")
-    ap.add_argument("--reject-dir", type=Path, default=ROOT / "blur_rejected")
-    ap.add_argument("--report", type=Path, default=ROOT / "blur_report.csv")
-    ap.add_argument("--review", type=Path, default=ROOT / "blur_review.html")
+    ap.add_argument("--out", type=Path, default=ROOT / "blur_output",
+                    help="โฟลเดอร์เก็บผล (ค่าเริ่มต้น: blur_output) แต่ละรอบจะได้โฟลเดอร์ย่อยตามเวลา")
+    ap.add_argument("--exclude-file", type=Path, default=None,
+                    help="รายชื่อภาพที่คัดออก (ค่าเริ่มต้น: blur_output\\blur_exclude.txt)")
     ap.add_argument("--review-limit", type=int, default=600, help="จำนวนภาพสูงสุดในหน้า review")
     ap.add_argument("--per-page", type=int, default=60, help="จำนวนรูปต่อหน้าใน review")
     ap.add_argument("--no-review", action="store_true", help="ไม่ต้องทำหน้า review/รูปย่อ")
@@ -239,29 +244,33 @@ def main() -> int:
         print(f"ไม่พบภาพใน {images_dir}")
         return 0
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_root = a.out.resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    if a.exclude_file is None:
+        a.exclude_file = out_root / "blur_exclude.txt"
     exclude = load_exclude(a.exclude_file)
 
     # ---- mode 3: apply existing exclude list only
     if a.apply_exclude:
         targets = [p for p in images if p.stem in exclude]
-        dest = a.reject_dir / f"exclude_{stamp}"
+        dest = out_root / f"exclude_{stamp}" / "rejected"
         for p in targets:
             move_pair(p, images_dir, labels_dir, dest)
         print(f"blur_exclude.txt มี {len(exclude)} ชื่อ -> ย้ายออกจาก dataset {len(targets)} ภาพ"
               + (f" ไปที่ {dest}" if targets else ""))
         return 0
 
+    # ---- โฟลเดอร์ของรอบนี้:  blur_output\<เวลา>\
+    run_dir = out_root / stamp
+    run_dir.mkdir(parents=True, exist_ok=True)
+    a.report = run_dir / "blur_report.csv"
+    a.review = run_dir / "blur_review.html"
+
     # ---- score every image
     print(f"กำลังวัดความคมชัด {len(images)} ภาพ ({a.workers} processes) ...")
     thumb_dir = None
     if not a.no_review:
-        thumb_dir = a.review.parent / (a.review.stem + "_thumbs")
-        if thumb_dir.exists():
-            for old in thumb_dir.glob("*.jpg"):
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
+        thumb_dir = run_dir / "thumbs"
         thumb_dir.mkdir(parents=True, exist_ok=True)
     # ทำรูปย่อให้ทุกภาพตอนอ่านอยู่แล้ว (ไม่ต้องอ่านไฟล์ซ้ำ)
     jobs = [(p, a.size, thumb_dir, f"{i:06d}.jpg") for i, p in enumerate(images)]
@@ -306,23 +315,26 @@ def main() -> int:
           f" | ไม่มีขอบ/ภาพว่าง {len(empty)} (ไม่คัดออก) | อ่านไม่ได้ {len(errors)}")
     if errors:
         print("  * ไฟล์ที่อ่านไม่ได้อาจเสีย (PNG CRC error) ดูรายชื่อใน report - สคริปต์ไม่ย้ายไฟล์พวกนี้")
-    print(f"รายงาน: {a.report}")
-    if thumb_dir is not None:
-        print(f"หน้าตรวจด้วยตา: {a.review}  (รูปย่ออยู่ใน {thumb_dir.name}\\)")
+    summary = {"time": stamp, "images_dir": str(images_dir), "max_blur": a.max_blur,
+               "total": len(rows), "blur": len(blurry), "no_edges": len(empty),
+               "read_error": len(errors), "moved": bool(a.move)}
+    if vals:
+        summary.update({"median_blur_px": round(float(q[0]), 3), "max_blur_px": round(float(q[3]), 3)})
+    (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"ผลรอบนี้: {run_dir}")
+    print("  blur_report.csv  blur_review.html  summary.json" + ("  thumbs\\" if thumb_dir else ""))
 
     if not a.move:
         print("\n(โหมดรายงานอย่างเดียว - ใส่ --move เพื่อย้ายภาพเบลอออกจริง)")
         return 0
 
-    dest = a.reject_dir / stamp
+    dest = run_dir / "rejected"
     n_lbl = 0
     for r in blurry:
         p = Path(r["path"])
         n_lbl += move_pair(p, images_dir, labels_dir, dest)
         exclude.add(p.stem)
     save_exclude(a.exclude_file, exclude)
-    if blurry:
-        shutil.copy2(a.report, dest / "blur_report.csv")
     print(f"\nย้ายแล้ว {len(blurry)} ภาพ + {n_lbl} label -> {dest}")
     print(f"บันทึกชื่อใน {a.exclude_file} (ทั้งหมด {len(exclude)} ชื่อ)")
     return 0
