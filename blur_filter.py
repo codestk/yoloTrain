@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+r"""
+blur_filter.py - ตรวจความคมชัดของภาพใน dataset YOLO และคัดภาพเบลอออก
+
+วิธีวัด (ประมาณ "ความกว้างของขอบเบลอ" เป็นพิกเซล = blur_px)
+  - ย่อภาพให้ด้านยาวเท่ากับ --size (ค่าเริ่มต้น 640 = ขนาดที่โมเดลเห็นตอนเทรน)
+  - หาขอบของเมล็ดข้าวจาก gradient แนวตั้ง (d/dy) -> ลายเส้นแนวตั้งของพื้นหลังไม่ถูกนับ
+  - เทียบความชันของขอบที่ 2 สเกล (Gaussian sigma 1 และ 2) แล้วคำนวณย้อนกลับว่า
+    ขอบถูกเบลอไปกี่พิกเซล  -> ไม่ขึ้นกับจำนวนเมล็ดในภาพ
+  - blur_px สูง = เบลอ   (ภาพคมปกติ ~1.0-1.2,  เบลอชัดเจน >= 1.6,  เบลอหนัก > 2)
+  - ภาพที่ไม่มีขอบเลย (ภาพว่างไม่มีข้าว) จะได้สถานะ NO_EDGES และไม่ถูกคัดออก
+
+โหมดการใช้งาน
+  1) ดูรายงานก่อน (ไม่ย้ายไฟล์):
+       python blur_filter.py
+     -> ได้ blur_report.csv + blur_review.html (ภาพเรียงจากเบลอสุด ไว้เปิดดูด้วยตา)
+
+  2) ย้ายภาพเบลอ + label ออกจาก dataset:
+       python blur_filter.py --move
+     -> ภาพ/label ถูกย้ายไป blur_rejected\<เวลา>\images|labels (ไม่ลบทิ้ง กู้คืนได้)
+     -> ชื่อภาพถูกบันทึกใน blur_exclude.txt
+
+  3) ใช้รายชื่อเดิมคัดออกซ้ำ (หลัง export จาก Label Studio ใหม่ทุกครั้ง):
+       python blur_filter.py --apply-exclude
+     -> ไม่คำนวณใหม่ แค่ย้ายภาพที่อยู่ใน blur_exclude.txt ออกจาก custom_data
+
+เกณฑ์ตัดสิน
+  --max-blur 1.6     (ค่าเริ่มต้น) blur_px มากกว่า 1.6 = เบลอ
+                     ปรับลดเป็น 1.4 ถ้าอยากคัดเข้มขึ้น / เพิ่มเป็น 2.0 ถ้าอยากเอาออกเฉพาะที่เบลอหนัก
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import html
+import os
+import shutil
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    print("ต้องติดตั้ง OpenCV ก่อน:  pip install opencv-python numpy", file=sys.stderr)
+    raise SystemExit(1)
+
+ROOT = Path(__file__).resolve().parent
+IMG_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+
+
+# ---------------------------------------------------------------- scoring
+def read_gray(path: Path) -> "np.ndarray | None":
+    """อ่านภาพแบบ grayscale (รองรับ path ภาษาไทยบน Windows)"""
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+    except OSError:
+        return None
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+
+
+S1, S2 = 1.0, 2.0  # Gaussian sigma ของ 2 สเกลที่ใช้เทียบ
+
+
+def blur_px(gray: "np.ndarray", min_edges: int = 300) -> tuple[float | None, int]:
+    """ประมาณ sigma ของการเบลอที่ขอบเมล็ด (หน่วยพิกเซล) -> (blur_px หรือ None, จำนวนจุดขอบ)"""
+    g = gray.astype(np.float32)
+    g1 = np.abs(cv2.Sobel(cv2.GaussianBlur(g, (0, 0), S1), cv2.CV_32F, 0, 1, ksize=3))
+    g2 = np.abs(cv2.Sobel(cv2.GaussianBlur(g, (0, 0), S2), cv2.CV_32F, 0, 1, ksize=3))
+    # จุดขอบ = จุดสูงสุดเฉพาะที่ตามแนวตั้ง และแรงพอ (ตัด noise / พื้นหลังเรียบ)
+    local_max = cv2.dilate(g2, np.ones((5, 1), np.uint8))
+    thr = max(float(np.percentile(g2, 97)), 32.0)
+    mask = (g2 >= local_max) & (g2 > thr)
+    n = int(mask.sum())
+    if n < min_edges:
+        return None, n
+    # ขอบแบบ step ที่ถูกเบลอ sigma_b:  g1/g2 = sqrt(sb^2 + S2^2) / sqrt(sb^2 + S1^2)
+    r = max(float(np.median(g1[mask] / g2[mask])), 1.0001)
+    sb2 = (S2 ** 2 - r ** 2 * S1 ** 2) / (r ** 2 - 1)
+    return float(np.sqrt(max(sb2, 0.0))), n
+
+
+def sharpness(path: Path, size: int) -> tuple[str, float | None, int, bool]:
+    """คืนค่า (path, blur_px, จำนวนจุดขอบ, อ่านไฟล์ได้ไหม)"""
+    gray = read_gray(path)
+    if gray is None:
+        return str(path), None, 0, False
+    h, w = gray.shape
+    scale = size / max(h, w)
+    if scale < 1:
+        gray = cv2.resize(gray, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+    b, n = blur_px(gray)
+    return str(path), b, n, True
+
+
+def _score_one(args):
+    return sharpness(*args)
+
+
+# ---------------------------------------------------------------- helpers
+def list_images(folder: Path) -> list[Path]:
+    return sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in IMG_EXT)
+
+
+def label_for(img: Path, images_dir: Path, labels_dir: Path) -> Path:
+    rel = img.relative_to(images_dir).with_suffix(".txt")
+    return labels_dir / rel
+
+
+def move_pair(img: Path, images_dir: Path, labels_dir: Path, dest: Path) -> bool:
+    """ย้ายภาพและ label คู่กันไปยัง dest/images และ dest/labels"""
+    rel = img.relative_to(images_dir)
+    (dest / "images" / rel).parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(img), str(dest / "images" / rel))
+    lbl = label_for(img, images_dir, labels_dir)
+    if lbl.exists():
+        (dest / "labels" / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(lbl), str(dest / "labels" / rel.with_suffix(".txt")))
+        return True
+    return False
+
+
+def load_exclude(path: Path) -> set[str]:
+    if not path.exists():
+        return set()
+    return {ln.strip() for ln in path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.startswith("#")}
+
+
+def save_exclude(path: Path, names: set[str]) -> None:
+    lines = ["# ภาพที่ถูกคัดออกเพราะเบลอ (ชื่อไฟล์ไม่รวมนามสกุล) - ลบบรรทัดออกเพื่อเอาภาพกลับมาใช้"]
+    path.write_text("\n".join(lines + sorted(names)) + "\n", encoding="utf-8")
+
+
+def write_review_html(path: Path, rows: list[dict], images_dir: Path, limit: int) -> None:
+    """หน้า HTML แสดงภาพเรียงจากเบลอสุด ใช้ตรวจด้วยตาก่อนตัดสินใจ"""
+    cards = []
+    for r in rows[:limit]:
+        uri = Path(r["path"]).resolve().as_uri()
+        color = {"BLUR": "#c0392b", "OK": "#27ae60"}.get(r["status"], "#888")
+        cards.append(
+            f'<a href="{uri}" target="_blank" class="card" style="border-color:{color}">'
+            f'<img loading="lazy" src="{uri}"><div><b style="color:{color}">{r["status"]}</b> '
+            f'blur {r["blur"]:.2f}px<br><small>{html.escape(Path(r["path"]).name)}</small></div></a>')
+    page = f"""<!doctype html><meta charset="utf-8"><title>Blur review</title>
+<style>body{{font-family:sans-serif;background:#222;color:#eee;margin:16px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}}
+.card{{border:3px solid;border-radius:6px;background:#333;color:#eee;text-decoration:none;font-size:13px}}
+.card img{{width:100%;display:block}} .card div{{padding:4px 6px;word-break:break-all}}</style>
+<h2>Blur review - {html.escape(str(images_dir))}</h2>
+<p>เรียงจากเบลอมากสุด {min(limit, len(rows))} ภาพแรก จาก {len(rows)} ภาพ (คลิกภาพเพื่อดูขนาดเต็ม).
+ดูว่าเส้นแบ่ง BLUR / OK อยู่ถูกตำแหน่งไหม ถ้าไม่ถูกให้ปรับ --max-blur</p>
+<div class="grid">{''.join(cards)}</div>"""
+    path.write_text(page, encoding="utf-8")
+
+
+# ---------------------------------------------------------------- main
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ตรวจความคมชัดและคัดภาพเบลอออกจาก dataset YOLO")
+    ap.add_argument("--images", type=Path, default=ROOT / "custom_data" / "images",
+                    help="โฟลเดอร์ภาพ (ค่าเริ่มต้น: custom_data\\images)")
+    ap.add_argument("--labels", type=Path, default=None,
+                    help="โฟลเดอร์ label (ค่าเริ่มต้น: โฟลเดอร์ labels ข้างๆ images)")
+    ap.add_argument("--max-blur", type=float, default=1.6,
+                    help="blur_px มากกว่านี้ = เบลอ (ค่าเริ่มต้น 1.6; ภาพคมปกติ ~1.0-1.2)")
+    ap.add_argument("--size", type=int, default=640, help="ย่อด้านยาวเหลือเท่านี้ก่อนวัด (ค่าเริ่มต้น 640)")
+    ap.add_argument("--move", action="store_true", help="ย้ายภาพเบลอ + label ออกไป blur_rejected\\")
+    ap.add_argument("--apply-exclude", action="store_true",
+                    help="แค่ย้ายภาพที่อยู่ใน blur_exclude.txt ออก (ไม่คำนวณใหม่)")
+    ap.add_argument("--exclude-file", type=Path, default=ROOT / "blur_exclude.txt")
+    ap.add_argument("--reject-dir", type=Path, default=ROOT / "blur_rejected")
+    ap.add_argument("--report", type=Path, default=ROOT / "blur_report.csv")
+    ap.add_argument("--review", type=Path, default=ROOT / "blur_review.html")
+    ap.add_argument("--review-limit", type=int, default=300, help="จำนวนภาพในหน้า review")
+    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    a = ap.parse_args()
+
+    images_dir = a.images.resolve()
+    labels_dir = (a.labels or images_dir.parent / "labels").resolve()
+    if not images_dir.is_dir():
+        print(f"ไม่พบโฟลเดอร์ภาพ: {images_dir}", file=sys.stderr)
+        return 2
+    images = list_images(images_dir)
+    if not images:
+        print(f"ไม่พบภาพใน {images_dir}")
+        return 0
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    exclude = load_exclude(a.exclude_file)
+
+    # ---- mode 3: apply existing exclude list only
+    if a.apply_exclude:
+        targets = [p for p in images if p.stem in exclude]
+        dest = a.reject_dir / f"exclude_{stamp}"
+        for p in targets:
+            move_pair(p, images_dir, labels_dir, dest)
+        print(f"blur_exclude.txt มี {len(exclude)} ชื่อ -> ย้ายออกจาก dataset {len(targets)} ภาพ"
+              + (f" ไปที่ {dest}" if targets else ""))
+        return 0
+
+    # ---- score every image
+    print(f"กำลังวัดความคมชัด {len(images)} ภาพ ({a.workers} processes) ...")
+    jobs = [(p, a.size) for p in images]
+    results = []
+    with ProcessPoolExecutor(max_workers=a.workers) as ex:
+        for i, r in enumerate(ex.map(_score_one, jobs, chunksize=8), 1):
+            results.append(r)
+            if i % 200 == 0 or i == len(jobs):
+                print(f"  {i}/{len(jobs)}", flush=True)
+
+    rows = []
+    for path, b, n, readable in results:
+        if not readable:
+            status = "READ_ERROR"
+        elif b is None:
+            status = "NO_EDGES"
+        else:
+            status = "BLUR" if b > a.max_blur else "OK"
+        rows.append({"status": status, "blur": b if b is not None else -1.0, "edges": n, "path": path})
+    rows.sort(key=lambda r: -r["blur"])
+    blurry = [r for r in rows if r["status"] == "BLUR"]
+    errors = [r for r in rows if r["status"] == "READ_ERROR"]
+    empty = [r for r in rows if r["status"] == "NO_EDGES"]
+    vals = [r["blur"] for r in rows if r["blur"] >= 0]
+
+    with a.report.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["status", "blur_px", "edge_points", "has_label", "path"])
+        for r in rows:
+            has_lbl = label_for(Path(r["path"]), images_dir, labels_dir).exists()
+            w.writerow([r["status"], f'{r["blur"]:.3f}', r["edges"], has_lbl, r["path"]])
+    write_review_html(a.review, [r for r in rows if r["blur"] >= 0], images_dir, a.review_limit)
+
+    if vals:
+        q = np.percentile(vals, [50, 95, 99, 100])
+        print(f"\nblur_px: median={q[0]:.2f}  p95={q[1]:.2f}  p99={q[2]:.2f}  max={q[3]:.2f}")
+    print(f"เกณฑ์: blur_px > {a.max_blur} = เบลอ")
+    print(f"ทั้งหมด {len(rows)} ภาพ | เบลอ {len(blurry)} ({100 * len(blurry) / len(rows):.1f}%)"
+          f" | ไม่มีขอบ/ภาพว่าง {len(empty)} (ไม่คัดออก) | อ่านไม่ได้ {len(errors)}")
+    if errors:
+        print("  * ไฟล์ที่อ่านไม่ได้อาจเสีย (PNG CRC error) ดูรายชื่อใน report - สคริปต์ไม่ย้ายไฟล์พวกนี้")
+    print(f"รายงาน: {a.report}\nหน้าตรวจด้วยตา: {a.review}")
+
+    if not a.move:
+        print("\n(โหมดรายงานอย่างเดียว - ใส่ --move เพื่อย้ายภาพเบลอออกจริง)")
+        return 0
+
+    dest = a.reject_dir / stamp
+    n_lbl = 0
+    for r in blurry:
+        p = Path(r["path"])
+        n_lbl += move_pair(p, images_dir, labels_dir, dest)
+        exclude.add(p.stem)
+    save_exclude(a.exclude_file, exclude)
+    if blurry:
+        shutil.copy2(a.report, dest / "blur_report.csv")
+    print(f"\nย้ายแล้ว {len(blurry)} ภาพ + {n_lbl} label -> {dest}")
+    print(f"บันทึกชื่อใน {a.exclude_file} (ทั้งหมด {len(exclude)} ชื่อ)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
