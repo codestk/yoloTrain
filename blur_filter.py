@@ -43,10 +43,12 @@ import datetime as dt
 import html
 import json
 import os
+import re
 import shutil
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -174,17 +176,20 @@ def write_review_html(path: Path, rows: list[dict], images_dir: Path, limit: int
             "n": Path(r["path"]).name,
             "s": r["status"],
             "b": round(r["blur"], 2),
+            "k": r.get("task_url", ""),
+            "i": r.get("task_id", ""),
         })
     data = json.dumps(items, ensure_ascii=False)
     page = f"""<!doctype html><meta charset="utf-8"><title>Blur review</title>
 <style>body{{font-family:sans-serif;background:#222;color:#eee;margin:16px}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}}
-.card{{border:3px solid;border-radius:6px;background:#333;color:#eee;text-decoration:none;font-size:13px}}
+.card{{border:3px solid;border-radius:6px;background:#333;color:#eee;font-size:13px}}
 .card img{{width:100%;display:block;aspect-ratio:5/4;object-fit:cover;background:#111}}
+.card a{{color:#7fb8ff}}
 .card div{{padding:4px 6px;word-break:break-all}}
 .nav{{margin:10px 0;display:flex;gap:8px;align-items:center}} button{{padding:6px 14px;font-size:14px}}</style>
 <h2>Blur review - {html.escape(str(images_dir))}</h2>
-<p>เรียงจากเบลอมากสุด {len(items)} ภาพ (รูปย่อ = กลางภาพ 50%). คลิกรูปเพื่อเปิดภาพเต็ม.
+<p>เรียงจากเบลอมากสุด {len(items)} ภาพ (รูปย่อ = กลางภาพ 50%). คลิกรูปเพื่อเปิดภาพเต็ม, คลิก "เปิด task" เพื่อไปแก้ใน Label Studio.
 ถ้าเส้นแบ่ง BLUR / OK ไม่ถูก ให้ปรับ --max-blur</p>
 <div class="nav"><button id="prev">&laquo; ก่อนหน้า</button><span id="info"></span>
 <button id="next">ถัดไป &raquo;</button></div>
@@ -199,9 +204,10 @@ function show(){{
   document.getElementById("info").textContent="หน้า "+(pg+1)+" / "+n;
   document.getElementById("grid").innerHTML=D.slice(pg*P,pg*P+P).map(r=>{{
     const c=C[r.s]||"#888";
-    return '<a class="card" target="_blank" href="'+r.u+'" style="border-color:'+c+'">'+
-      '<img loading="lazy" src="'+encodeURI(r.t)+'"><div><b style="color:'+c+'">'+r.s+'</b> blur '+
-      r.b.toFixed(2)+'px<br><small>'+esc(r.n)+'</small></div></a>';}}).join("");
+    const lk=r.k?' <a target="_blank" href="'+esc(r.k)+'">เปิด task '+esc(r.i)+' &#8599;</a>':' <small>(ไม่พบ task)</small>';
+    return '<div class="card" style="border-color:'+c+'"><a target="_blank" href="'+r.u+'">'+
+      '<img loading="lazy" src="'+encodeURI(r.t)+'"></a><div><b style="color:'+c+'">'+r.s+'</b> blur '+
+      r.b.toFixed(2)+'px'+lk+'<br><small>'+esc(r.n)+'</small></div></div>';}}).join("");
   window.scrollTo(0,0);
 }}
 for (const id of ["prev","prev2"]) document.getElementById(id).onclick=()=>{{pg--;show();}};
@@ -209,6 +215,61 @@ for (const id of ["next","next2"]) document.getElementById(id).onclick=()=>{{pg+
 show();
 </script>"""
     path.write_text(page, encoding="utf-8")
+
+
+# ---------------------------------------------------------------- Label Studio task links
+LS_PREFIX_RE = re.compile(r"^[0-9a-f]{8}-", re.IGNORECASE)
+
+
+def find_tasks_json(images_dir: Path, given: "Path | None") -> "Path | None":
+    """JSON ที่ใช้หา task ID: ที่ระบุเอง > JSON ล่าสุดใน custom_data (export รอบนี้) > project-9.json"""
+    if given:
+        return given if given.is_file() else None
+    cands = sorted(images_dir.parent.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if cands:
+        return cands[0]
+    fallback = ROOT / "project-9.json"
+    return fallback if fallback.is_file() else None
+
+
+def load_task_map(json_path: "Path | None") -> tuple[dict, dict]:
+    """คืน (ชื่อไฟล์เต็ม -> task id, ชื่อที่ตัด prefix แล้ว -> {task id})"""
+    full, stripped = {}, {}
+    if not json_path:
+        return full, stripped
+    try:
+        obj = json.loads(json_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return full, stripped
+    if isinstance(obj, dict):
+        obj = obj.get("tasks", obj.get("results", []))
+    for t in obj if isinstance(obj, list) else []:
+        if not isinstance(t, dict) or "id" not in t:
+            continue
+        for val in (t.get("data") or {}).values():
+            if not isinstance(val, str):
+                continue
+            name = Path(unquote(urlparse(val).path.replace("\\", "/"))).name.lower()
+            if Path(name).suffix not in IMG_EXT:
+                continue
+            full[name] = str(t["id"])
+            stripped.setdefault(LS_PREFIX_RE.sub("", name), set()).add(str(t["id"]))
+    return full, stripped
+
+
+def task_id_for(path: str, task_map: tuple[dict, dict]) -> str:
+    full, stripped = task_map
+    name = Path(path).name.lower()
+    if name in full:
+        return full[name]
+    if LS_PREFIX_RE.match(name):
+        return ""  # ชื่อมี prefix ของ Label Studio แต่ไม่มีใน JSON -> อย่าเดา (อาจเป็น task อื่น)
+    ids = stripped.get(LS_PREFIX_RE.sub("", name), set())
+    return next(iter(ids)) if len(ids) == 1 else ""
+
+
+def task_url(tid: str, base_url: str, project_id: int) -> str:
+    return f"{base_url.rstrip('/')}/projects/{project_id}/data?task={tid}" if tid else ""
 
 
 # ---------------------------------------------------------------- main
@@ -231,6 +292,10 @@ def main() -> int:
     ap.add_argument("--review-limit", type=int, default=600, help="จำนวนภาพสูงสุดในหน้า review")
     ap.add_argument("--per-page", type=int, default=60, help="จำนวนรูปต่อหน้าใน review")
     ap.add_argument("--no-review", action="store_true", help="ไม่ต้องทำหน้า review/รูปย่อ")
+    ap.add_argument("--tasks-json", type=Path, default=None,
+                    help="Label Studio JSON สำหรับลิงก์ไป task (ค่าเริ่มต้น: JSON ล่าสุดใน custom_data หรือ project-9.json)")
+    ap.add_argument("--base-url", default="http://pc-max:8080", help="address ของ Label Studio")
+    ap.add_argument("--project-id", type=int, default=9)
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     a = ap.parse_args()
 
@@ -291,6 +356,11 @@ def main() -> int:
             status = "BLUR" if b > a.max_blur else "OK"
         rows.append({"status": status, "blur": b if b is not None else -1.0, "edges": n, "path": path,
                      "thumb": f"{i:06d}.jpg"})
+    tj = find_tasks_json(images_dir, a.tasks_json)
+    tmap = load_task_map(tj)
+    for r in rows:
+        r["task_id"] = task_id_for(r["path"], tmap)
+        r["task_url"] = task_url(r["task_id"], a.base_url, a.project_id)
     rows.sort(key=lambda r: -r["blur"])
     blurry = [r for r in rows if r["status"] == "BLUR"]
     errors = [r for r in rows if r["status"] == "READ_ERROR"]
@@ -299,10 +369,13 @@ def main() -> int:
 
     with a.report.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["status", "blur_px", "edge_points", "has_label", "path"])
+        w.writerow(["status", "blur_px", "edge_points", "task_id", "task_url", "path"])
         for r in rows:
-            has_lbl = label_for(Path(r["path"]), images_dir, labels_dir).exists()
-            w.writerow([r["status"], f'{r["blur"]:.3f}', r["edges"], has_lbl, r["path"]])
+            w.writerow([r["status"], f'{r["blur"]:.3f}', r["edges"], r["task_id"], r["task_url"], r["path"]])
+    # รายการ task ที่ควรเปิดดูใน Label Studio
+    (run_dir / "blur_tasks.txt").write_text(
+        "".join(f'{r["task_id"] or "-"}\t{r["blur"]:.2f}px\t{r["task_url"] or Path(r["path"]).name}\n'
+                for r in rows if r["status"] == "BLUR"), encoding="utf-8")
     if thumb_dir is not None:
         write_review_html(a.review, [r for r in rows if r["blur"] >= 0], images_dir,
                           a.review_limit, thumb_dir, a.per_page)
@@ -315,17 +388,23 @@ def main() -> int:
           f" | ไม่มีขอบ/ภาพว่าง {len(empty)} (ไม่คัดออก) | อ่านไม่ได้ {len(errors)}")
     if errors:
         print("  * ไฟล์ที่อ่านไม่ได้อาจเสีย (PNG CRC error) ดูรายชื่อใน report - สคริปต์ไม่ย้ายไฟล์พวกนี้")
-    summary = {"time": stamp, "images_dir": str(images_dir), "max_blur": a.max_blur,
+    summary = {"tasks_json": str(tj) if tj else None,
+               "blur_with_task_id": sum(1 for r in blurry if r["task_id"]), "time": stamp, "images_dir": str(images_dir), "max_blur": a.max_blur,
                "total": len(rows), "blur": len(blurry), "no_edges": len(empty),
                "read_error": len(errors), "moved": bool(a.move)}
     if vals:
         summary.update({"median_blur_px": round(float(q[0]), 3), "max_blur_px": round(float(q[3]), 3)})
     (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"ผลรอบนี้: {run_dir}")
-    print("  blur_report.csv  blur_review.html  summary.json" + ("  thumbs\\" if thumb_dir else ""))
+    print("  blur_report.csv  blur_review.html  blur_tasks.txt  summary.json" + ("  thumbs\\" if thumb_dir else ""))
+    if tj:
+        print(f"ลิงก์ Label Studio จาก {tj.name}: ภาพเบลอหา task เจอ "
+              f"{sum(1 for r in blurry if r['task_id'])}/{len(blurry)}")
+    else:
+        print("! ไม่พบ Label Studio JSON - รายงานจะไม่มีลิงก์ไป task (ใส่ --tasks-json)")
 
     if not a.move:
-        print("\n(โหมดรายงานอย่างเดียว - ใส่ --move เพื่อย้ายภาพเบลอออกจริง)")
+        print("\nเปิด blur_review.html แล้วคลิก 'เปิด task' เพื่อลบ/แก้ภาพใน Label Studio")
         return 0
 
     dest = run_dir / "rejected"
